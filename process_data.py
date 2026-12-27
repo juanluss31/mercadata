@@ -1,5 +1,4 @@
 import os
-import time
 import io
 import pandas as pd
 import pdfplumber
@@ -77,6 +76,7 @@ _ALGOLIA_HEADERS = {
 }
 
 
+@st.cache_data(ttl=3600, show_spinner=False)
 def fetch_current_price(item_name: str) -> float | None:
     """Consulta el precio vigente de un producto en tienda.mercadona.es via Algolia.
 
@@ -106,6 +106,7 @@ def fetch_current_price(item_name: str) -> float | None:
     return None
 
 
+@st.cache_data(ttl=21600, show_spinner=False)
 def categorize_item(item):
     """Función para categorizar los ítems usando la API de Mercadona"""
 
@@ -124,11 +125,8 @@ def categorize_item(item):
     if not any(keyword in item for keyword in banedwords):
         try:
             response = requests.post(_ALGOLIA_URL, headers=_ALGOLIA_HEADERS, data=json.dumps(body), timeout=10)
-            # Hacer la petición POST
-            response = requests.post(_ALGOLIA_URL, headers=_ALGOLIA_HEADERS, data=json.dumps(body), timeout=10)
             response.raise_for_status()
             response_json = response.json()
-            time.sleep(0.5)  # Esperar 0.5 segundos para no exceder el límite de peticiones
 
             # Verificar si hay hits en la respuesta
             if response_json.get("hits"):
@@ -291,10 +289,20 @@ def process_pdfs(uploaded_files) -> pd.DataFrame:
     """Procesa una lista de UploadedFile de Streamlit y devuelve un DataFrame."""
     import io
     all_rows = []
+    seen_ticket_ids = set()
     for uploaded_file in uploaded_files:
         buf = io.BytesIO(uploaded_file.getbuffer())
         rows = _process_pdf_bytes_to_rows(buf, uploaded_file.name)
-        all_rows.extend(rows)
+        row_ticket_ids = {
+            str(row[1]).strip().lower()
+            for row in rows
+            if len(row) > 1 and str(row[1]).strip()
+        }
+        if row_ticket_ids and row_ticket_ids.intersection(seen_ticket_ids):
+            st.warning(f"Ticket duplicado omitido: {uploaded_file.name}")
+        else:
+            all_rows.extend(rows)
+            seen_ticket_ids.update(row_ticket_ids)
         if not rows:
             st.warning(f"No se pudo extraer texto del archivo: {uploaded_file.name}")
 
@@ -309,8 +317,10 @@ def _process_pdf_bytes_to_rows(pdf_bytes: "io.BytesIO", file_name: str) -> list:
     """Extrae filas de datos de un PDF dado como BytesIO. Devuelve lista de listas."""
     data = []
     with pdfplumber.open(pdf_bytes) as pdf:
-        page = pdf.pages[0]
-        text = page.extract_text()
+        text = "\n".join(
+            page.extract_text() or ""
+            for page in pdf.pages
+        )
         if not text:
             return data
 
@@ -332,6 +342,7 @@ def _extract_ticket_id_from_text(text: str) -> str | None:
     return ticket_id or None
 
 
+@st.cache_resource
 def get_google_drive_service():
     """Devuelve un cliente autenticado de Google Drive."""
     import io as _io
@@ -348,12 +359,17 @@ def list_new_pdfs_from_drive(processed_ids: set) -> list:
     """Devuelve lista de (file_id, file_name) de PDFs no procesados aún en la carpeta Drive."""
     service = get_google_drive_service()
     folder_id = st.secrets["google"]["drive_folder_id"]
-    results = service.files().list(
+    files = []
+    request = service.files().list(
         q=f"'{folder_id}' in parents and mimeType='application/pdf' and trashed=false",
-        fields="files(id, name)",
-        orderBy="createdTime desc"
-    ).execute()
-    files = results.get("files", [])
+        fields="nextPageToken, files(id, name)",
+        orderBy="createdTime desc",
+        pageSize=100,
+    )
+    while request is not None:
+        results = request.execute()
+        files.extend(results.get("files", []))
+        request = service.files().list_next(request, results)
     return [(f["id"], f["name"]) for f in files if f["id"] not in processed_ids]
 
 
@@ -409,8 +425,10 @@ def process_pdfs_from_drive(
         try:
             buf = download_pdf_from_drive(file_id)
             with pdfplumber.open(buf) as pdf:
-                first_page = pdf.pages[0] if pdf.pages else None
-                text = first_page.extract_text() if first_page else None
+                text = "\n".join(
+                    page.extract_text() or ""
+                    for page in pdf.pages
+                )
         except Exception:
             stats["failed_files"] += 1
             if progress_callback:
@@ -453,6 +471,8 @@ def process_pdfs_from_drive(
         all_rows.extend(rows)
         if rows:
             stats["processed_files"] += 1
+            if ticket_id:
+                normalized_existing_ids.add(ticket_id)
             if progress_callback:
                 progress_callback({
                     "index": index,

@@ -99,6 +99,7 @@ def _normalize_optional_numeric_column(series: pd.Series, column_name: str) -> p
     return parsed_values
 
 
+@st.cache_data(ttl=300)
 def normalize_and_validate_data(df: pd.DataFrame) -> pd.DataFrame:
     """Normaliza columnas y valida el esquema mínimo esperado."""
     if df.empty:
@@ -182,6 +183,20 @@ def append_to_sheet(df_new: pd.DataFrame):
         sh = gc.open_by_key(st.secrets["google"]["spreadsheet_id"])
         ws = sh.sheet1
         df_to_write = df_new.copy()
+
+        if "identificativo de ticket" in df_to_write.columns:
+            df_to_write["identificativo de ticket"] = df_to_write["identificativo de ticket"].astype(str).str.strip()
+            existing_records = ws.get_all_records()
+            existing_ids = {
+                str(record.get("identificativo de ticket", "")).strip().lower()
+                for record in existing_records
+                if str(record.get("identificativo de ticket", "")).strip()
+            }
+            incoming_ids = df_to_write["identificativo de ticket"].astype(str).str.strip().str.lower()
+            df_to_write = df_to_write.loc[~incoming_ids.isin(existing_ids)].copy()
+            if df_to_write.empty:
+                return df_to_write
+
         if "fecha" in df_to_write.columns:
             df_to_write["fecha"] = pd.to_datetime(
                 df_to_write["fecha"],
@@ -205,6 +220,7 @@ def append_to_sheet(df_new: pd.DataFrame):
 
         df_to_write = df_to_write.reindex(columns=header_order, fill_value="")
         ws.append_rows(df_to_write.values.tolist(), value_input_option="RAW")
+        return df_to_write
     except PermissionError as exc:
         raise RuntimeError(
             "No se puede escribir en Google Sheets por permisos. Comparte la hoja con el "
@@ -306,7 +322,12 @@ def get_new_tickets_only(df_new: pd.DataFrame, existing_ticket_ids: set) -> pd.D
         return normalized_new
 
     ids = normalized_new["identificativo de ticket"].astype(str).str.strip().str.lower()
-    return normalized_new.loc[~ids.isin(existing_ticket_ids)]
+    allowed_ids = set(
+        id_
+        for id_ in ids.unique()
+        if id_ and id_ not in existing_ticket_ids
+    )
+    return normalized_new.loc[ids.isin(allowed_ids)]
 
 
 filtered_data_by_month = pd.DataFrame()
@@ -364,17 +385,20 @@ if st.button("🔄 Importar tickets nuevos desde Gmail/Drive"):
             if not df_new.empty:
                 df_to_append = get_new_tickets_only(df_new, existing_ticket_ids)
                 if not df_to_append.empty:
-                    append_to_sheet(df_to_append)
+                    df_appended = append_to_sheet(df_to_append)
                     st.cache_data.clear()
-                    st.success(
-                        f"Importación completada: {df_to_append['identificativo de ticket'].nunique()} ticket(s) nuevo(s), "
-                        f"{len(df_to_append)} fila(s) añadida(s)."
-                    )
-                    st.caption(
-                        f"Procesados: {import_stats['processed_files']} | "
-                        f"Omitidos por duplicado: {import_stats['skipped_duplicates']} | "
-                        f"Sin datos/error: {import_stats['failed_files']}"
-                    )
+                    if df_appended is not None and not df_appended.empty:
+                        st.success(
+                            f"Importación completada: {df_appended['identificativo de ticket'].nunique()} ticket(s) nuevo(s), "
+                            f"{len(df_appended)} fila(s) añadida(s)."
+                        )
+                        st.caption(
+                            f"Procesados: {import_stats['processed_files']} | "
+                            f"Omitidos por duplicado: {import_stats['skipped_duplicates']} | "
+                            f"Sin datos/error: {import_stats['failed_files']}"
+                        )
+                    else:
+                        st.info("Los tickets ya fueron añadidos por otra sesión. No se añadieron duplicados.")
                 else:
                     st.info("Los tickets ya estaban importados o no contenían datos válidos. No se añadieron duplicados.")
                     st.caption(
@@ -413,12 +437,15 @@ if uploaded_files:
                 existing_ticket_ids = get_existing_ticket_ids(df_existing)
                 df_to_append = get_new_tickets_only(df_new, existing_ticket_ids)
                 if not df_to_append.empty:
-                    append_to_sheet(df_to_append)
+                    df_appended = append_to_sheet(df_to_append)
                     st.cache_data.clear()
-                    st.success(
-                        f"PDFs procesados: {df_to_append['identificativo de ticket'].nunique()} ticket(s) nuevo(s), "
-                        f"{len(df_to_append)} fila(s) guardada(s) en Google Sheets."
-                    )
+                    if df_appended is not None and not df_appended.empty:
+                        st.success(
+                            f"PDFs procesados: {df_appended['identificativo de ticket'].nunique()} ticket(s) nuevo(s), "
+                            f"{len(df_appended)} fila(s) guardada(s) en Google Sheets."
+                        )
+                    else:
+                        st.info("Los datos ya estaban en Google Sheets. No se añadieron duplicados.")
                 else:
                     st.info("Estos datos ya existían en Google Sheets. No se añadieron duplicados.")
             else:
@@ -440,7 +467,11 @@ with st.sidebar:
                 data.set_index("fecha", inplace=True)
 
                 month_start_dates = data.index.to_period("M").to_timestamp().drop_duplicates().sort_values()
-                selected_month_start = st.selectbox("Selecciona el mes", month_start_dates.strftime('%Y-%m'), index=0)
+                selected_month_start = st.selectbox(
+                    "Selecciona el mes",
+                    month_start_dates.strftime('%Y-%m'),
+                    index=len(month_start_dates) - 1,
+                )
                 selected_month_start = pd.Timestamp(selected_month_start)
                 filtered_data_by_month = data[data.index.to_period("M").start_time == selected_month_start]
 
